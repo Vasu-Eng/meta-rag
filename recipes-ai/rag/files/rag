@@ -4,6 +4,8 @@
 
   rag ingest DIR|FILE ...   add or update documents in the index
   rag ask "QUESTION"        answer from the documents, with sources
+  rag chat                  a conversation: follow-up questions refer to earlier answers
+                            (/new = new conversation, /quit or Ctrl-D = end)
   rag search "QUERY"        show the matching passages only (no LLM)
   rag docs                  list indexed documents
   rag prune                 drop documents whose files are gone
@@ -22,6 +24,52 @@ sys.path.insert(0, "/usr/lib/rag")
 import ragcore  # noqa: E402
 
 
+def print_result(r):
+    """Sources, label and timings after a streamed answer."""
+    if r.get("mode") == "general":
+        print("\n\n(General answer from the language model, not from the documents.)")
+    if r["sources"]:
+        print("\n\nSources:")
+        for h in r["sources"]:
+            print("  [%d] %s, page %d" % (h["n"], h["path"], h["page"]))
+    else:
+        print()
+    t = r["timings"]
+    print("\n(%s s to first word, %s s total; prompt %s tok at %s tok/s, answer %s tok at %s tok/s)"
+          % (t.get("first_token_s"), t.get("total_s"), t.get("prompt_tokens"),
+             t.get("prompt_tok_s"), t.get("answer_tokens"), t.get("answer_tok_s")))
+
+
+def chat(cfg, a):
+    """Interactive conversation with memory. Without an index: general answers only."""
+    index = a.index or cfg["index"]
+    engine = ragcore.Rag(cfg, index) if index else ragcore.Assistant(cfg)
+    if index and not engine.documents():
+        print("(the index is empty: general answers only)")
+    history = []
+    stream = (lambda t: (sys.stdout.write(t), sys.stdout.flush()))
+    while True:
+        try:
+            q = input("\n> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not q:
+            continue
+        if q in ("/quit", "/exit"):
+            return 0
+        if q == "/new":
+            history = []
+            print("(new conversation)")
+            continue
+        if isinstance(engine, ragcore.Rag) and engine.documents():
+            r = engine.ask(q, a.k, stream, history=history)
+        else:
+            r = engine.ask_general(q, stream, history=history)
+        print_result(r)
+        history.append({"q": q, "a": r["answer"], "mode": r["mode"]})
+
+
 def main():
     ap = argparse.ArgumentParser(prog="rag", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -29,7 +77,7 @@ def main():
     ap.add_argument("--config")
     ap.add_argument("-k", type=int, help="number of passages (default from config)")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
-    ap.add_argument("cmd", choices=["ingest", "ask", "search", "docs", "prune", "status", "stop"])
+    ap.add_argument("cmd", choices=["ingest", "ask", "chat", "search", "docs", "prune", "status", "stop"])
     ap.add_argument("args", nargs="*")
     a = ap.parse_intermixed_args()
 
@@ -39,6 +87,8 @@ def main():
             for name in ("llm", "embed"):
                 ragcore.Server(name, "", cfg["run_dir"], [], 0).stop()
             return 0
+        if a.cmd == "chat":
+            return chat(cfg, a)
         rag = ragcore.Rag(cfg, a.index)
 
         if a.cmd == "ingest":
@@ -77,18 +127,7 @@ def main():
             if a.json:
                 print(json.dumps(r, indent=1))
                 return 0
-            if r.get("mode") == "general":
-                print("\n\n(General answer from the language model, not from the documents.)")
-            if r["sources"]:
-                print("\n\nSources:")
-                for h in r["sources"]:
-                    print("  [%d] %s, page %d" % (h["n"], h["path"], h["page"]))
-            else:
-                print()
-            t = r["timings"]
-            print("\n(%s s to first word, %s s total; prompt %s tok at %s tok/s, answer %s tok at %s tok/s)"
-                  % (t.get("first_token_s"), t.get("total_s"), t.get("prompt_tokens"),
-                     t.get("prompt_tok_s"), t.get("answer_tokens"), t.get("answer_tok_s")))
+            print_result(r)
             return 0
 
         if a.cmd == "docs":

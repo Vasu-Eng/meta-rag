@@ -3,7 +3,7 @@ DESCRIPTION = "Reads the CPU topology from sysfs (physical cores, Intel hybrid P
 low-power E-cores) and sets llama.cpp threads for generation (-t) and prompt processing \
 (-tb), pinned with OpenMP places. Includes a wrapper to run llama.cpp tools with these \
 settings, a login hook, and a llama-bench comparison mode."
-HOMEPAGE = "https://github.com/Vasu-Eng/airenclave"
+HOMEPAGE = "https://github.com/Vasu-Eng/meta-rag"
 SECTION = "utils"
 LICENSE = "MIT"
 LIC_FILES_CHKSUM = "file://llama-tune;beginline=2;endline=2;md5=b2dccaa94b3629a08bfb4f983cad6f89"

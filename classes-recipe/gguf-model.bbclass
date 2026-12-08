@@ -9,12 +9,16 @@
 #   SRC_URI[gguf.sha256sum], SRC_URI[sig.sha256sum], SRC_URI[card.sha256sum]
 #   LICENSE + LIC_FILES_CHKSUM (pointing at the "license:" line of the model card)
 #
+# A distro or image may move the output (defaults below):
+#   GGUF_INFOROOT    where the model.info packages install,   default ${datadir}/gguf-models
+#   GGUF_DEPLOY_SUBDIR  folder in DEPLOY_DIR_IMAGE for the model files, default gguf-models
+#
 # Output:
-#  - package ${PN} (a few KB): ${datadir}/airenclave/models/${PN}/{model.info,model.sig,README.md}
+#  - package ${PN} (a few KB): ${GGUF_INFOROOT}/${PN}/{model.info,model.sig,README.md}
 #    model.info = name, source, size, sha256, licence, partition name (key=value).
 #    Installing it in the OS puts the model's licence in the image licence manifest, and
 #    the boot code trusts the sha256 in it because the OS image itself is verified.
-#  - do_deploy: ${DEPLOY_DIR_IMAGE}/airenclave-models/${PN}/model.gguf, a hard link to the
+#  - do_deploy: ${DEPLOY_DIR_IMAGE}/${GGUF_DEPLOY_SUBDIR}/${PN}/model.gguf, a hard link to the
 #    file in DL_DIR. The image writes it to its own USB partition (GPT name = ${PN}), so the
 #    model never goes into the root filesystem and only the one the laptop needs is copied to RAM.
 # Large files: never in git, never in sstate. They live in DL_DIR (fetched once, checksum verified).
@@ -24,6 +28,8 @@ GGUF_COMMIT ?= ""
 GGUF_FILE ?= ""
 GGUF_SIZE ?= ""
 GGUF_SIG ?= ""
+GGUF_INFOROOT ?= "${datadir}/gguf-models"
+GGUF_DEPLOY_SUBDIR ?= "gguf-models"
 
 # Unique local file names in DL_DIR: <owner>--<repo>-<commit12>-<file>
 GGUF_DLPREFIX = "${@d.getVar('GGUF_REPO').replace('/', '--')}-${@d.getVar('GGUF_COMMIT')[:12]}"
@@ -48,7 +54,7 @@ EXCLUDE_FROM_WORLD = "1"
 do_configure[noexec] = "1"
 do_compile[noexec] = "1"
 
-GGUF_INFODIR = "${datadir}/airenclave/models/${PN}"
+GGUF_INFODIR = "${GGUF_INFOROOT}/${PN}"
 FILES:${PN} = "${GGUF_INFODIR}"
 
 do_install () {
@@ -72,7 +78,7 @@ EOF
 
 do_deploy () {
 	src="${DL_DIR}/${GGUF_DLPREFIX}-${GGUF_FILE}"
-	dst="${DEPLOYDIR}/airenclave-models/${PN}"
+	dst="${DEPLOYDIR}/${GGUF_DEPLOY_SUBDIR}/${PN}"
 	install -d "$dst"
 	# Hard link (same filesystem) or copy. Read-only, so nobody changes the DL_DIR copy by accident.
 	chmod 0444 "$src"

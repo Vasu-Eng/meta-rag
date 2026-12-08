@@ -61,6 +61,9 @@ DEFAULTS = {
 TEXT_EXT = {".txt", ".md", ".rst", ".csv", ".log", ".json", ".xml", ".yaml", ".yml",
             ".ini", ".conf", ".cfg", ".tex", ".html", ".htm"}
 PDF_EXT = {".pdf"}
+# Folders that never hold user documents (Windows, macOS, Android, Linux file systems)
+SKIP_DIRS = {"System Volume Information", "$RECYCLE.BIN", "RECYCLER", "lost+found", "LOST.DIR",
+             "Android", "__MACOSX"}
 
 NOT_FOUND = "The documents do not contain this information."
 NAME = os.environ.get("RAG_ASSISTANT_NAME", "the offline document assistant")
@@ -581,7 +584,7 @@ class Rag(Assistant):
         for p in paths:
             if os.path.isdir(p):
                 for root, dirs, names in os.walk(p):
-                    dirs[:] = [d for d in dirs if not d.startswith(".")]
+                    dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS]
                     for n in sorted(names):
                         files.append(os.path.join(root, n))
             else:
