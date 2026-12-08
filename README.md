@@ -8,16 +8,58 @@ runs without network access.
 It is used by the AirEnclave Vault distro (`../meta-airenclave`), but has no distro or
 machine settings of its own and can be used with any distro.
 
-## Status
+## Recipes
 
-Early development. The layer is in place; recipes follow:
-
-| Planned recipe | Checkpoint |
+| Recipe | What it provides |
 |---|---|
-| `llama-cpp` (runtime, CPU with runtime feature dispatch, Vulkan option) | CP3 |
-| Model packages (permissively licensed models only, pinned URL + checksum) | CP3 |
-| Embedding model, vector store, ingestion and query tools | CP4 |
-| Hardware probe and benchmark suite | CP5 |
+| `llama-cpp` | llama.cpp runtime: all x86 CPU backend variants, picked at run time; `llama-server`, `llama-cli`, `llama-bench`. No HTTPS downloads, no RPC, no web UI. |
+| `llama-tune` | Picks llama.cpp thread counts from the CPU topology (physical cores, Intel hybrid P/E cores, low-power E-cores skipped) and pins threads with OpenMP places. `llama-tune`, `llama-tune --env`, `llama-tune run <tool>`, `llama-tune --bench <model>`. |
+| `rag` | The `rag` command and the `ragcore` Python module: document ingestion (text, Markdown, HTML; PDF with pypdf or pdftotext), SQLite index with embedding vectors **and** FTS5 keyword search (fused by reciprocal rank), answers with numbered source citations. A router answers general questions with the LLM alone (labelled as such) and document questions from the documents; "not in the documents" when they do not contain the answer. Conversation memory for follow-up questions (`ask(..., history=...)`). Model servers on UNIX sockets only. |
+| `gguf-granite-embedding-small-english-r2` | Embedding model for `rag` (IBM Granite, Apache-2.0, 97 MB F16). Provenance of the GGUF conversion checked tensor by tensor against IBM's weights (see the recipe). |
+| `gguf-granite-*` | Language models (IBM Granite, Apache-2.0, pinned commit + sha256, OpenSSF signatures kept). Excluded from `world`. |
+
+### Using rag
+
+```
+rag ingest ~/documents                       # add or update files (unchanged files are skipped)
+rag ask "How often must the antenna be calibrated?"
+rag search "BP-9 battery"                    # passages only, no LLM
+rag docs | rag status | rag prune | rag stop
+```
+
+Configuration: `/etc/rag.conf` (models, index path, context size, passages per question,
+context and answer length, router thresholds, `general_answers`, conversation memory);
+every key can be overridden with `RAG_<KEY>` environment variables, e.g. `RAG_INDEX`.
+
+### Answer latency on a CPU
+
+Reading the prompt is the slowest step on a laptop CPU (~70 tokens/s for a 3B model), so
+`ragcore` keeps prompts small: only the best sentences of the top passages (`context_chars`),
+short system prompts cached in two llama-server slots (documents / general), short answers
+unless the question asks for detail, and a guard that stops a small model when it starts to
+repeat itself. Measured with granite-4.2-3b Q4_K_M on an Intel Core i7-12700H, CPU only:
+general questions 0.2-0.3 s and document questions 3-5 s to the first word.
+
+### Python API
+
+```python
+import ragcore
+rag = ragcore.Rag(ragcore.load_config(), "/path/to/index.db")
+rag.ingest(["/path/to/documents"])
+history = []
+r = rag.ask("What is the maximum power draw?", history=history)   # r["answer"], r["mode"], r["sources"]
+history.append({"q": "What is the maximum power draw?", "a": r["answer"], "mode": r["mode"]})
+r = rag.ask("And how often must it be calibrated?", history=history)  # a follow-up
+ragcore.Assistant().chat("Hello")   # the LLM alone, no index needed
+```
+The language model is not installed by `rag`: point `llm_model` (or `RAG_LLM_MODEL`) at a GGUF file.
+
+### Limits
+
+- Small models (1-3B) sometimes mix up related numbers from the same passage; the cited
+  source is shown for checking. Larger tiers answer more reliably.
+- Scanned PDFs without a text layer cannot be indexed (no OCR).
+- One embedding model per index: changing it requires a new index (detected and refused).
 
 ## Model licence policy
 
@@ -28,7 +70,9 @@ them from a pinned URL with a checksum.
 
 ## Dependencies
 
-- openembedded-core, branch `wrynose` (layer `core`)
+- openembedded-core, branch `wrynose` (layer `core`). Nothing else: Python, numpy and
+  SQLite (with FTS5) come from oe-core. PDF support is optional (a `python3-pypdf` or
+  `poppler` recipe from another layer).
 
 Release: `LAYERSERIES_COMPAT_rag = "wrynose"` (branch `wrynose` of this repository).
 

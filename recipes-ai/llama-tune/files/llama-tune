@@ -1,0 +1,159 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+#
+# llama-tune: choose llama.cpp thread counts and CPU placement from the CPU topology.
+#
+# Token generation is memory-bandwidth bound: a few fast cores saturate memory, and
+# every extra (slower) thread adds synchronisation cost. Prompt processing is compute
+# bound and gains from every core that is close to memory.
+#
+# Rules:
+#   - one thread per physical core (SMT siblings are skipped),
+#   - Intel hybrid CPUs: low-power E-cores (LP-E, on the SoC tile, no shared L3) are
+#     never used, they slow every other thread down,
+#   - generation  (-t):  the P-cores, topped up with E-cores to 6 threads when there are
+#     fewer than 6 P-cores (Core Ultra 5 225H, 4 P: -t 4 gave 15.3 tok/s, -t 6 16.7),
+#   - prompt      (-tb): the P-cores and the normal E-cores,
+#   - threads are pinned with OpenMP places (P-cores first), so the scheduler cannot
+#     move them onto LP-E or SMT siblings. llama.cpp's own --cpu-mask is ignored when
+#     ggml is built with OpenMP, OMP_PLACES is not.
+#
+# Usage:
+#   llama-tune               human-readable report
+#   llama-tune --env         shell variables (eval "$(llama-tune --env)")
+#   llama-tune run CMD ARGS  run a llama.cpp tool with the tuned -t/-tb and pinning
+#   llama-tune --bench MODEL measure the candidates with llama-bench (about a minute)
+
+set -u
+SYS=${LLAMA_TUNE_SYSFS:-/sys}
+CPU=$SYS/devices/system/cpu
+
+# Expand a kernel CPU list ("0-3,8,10-11") into one number per line.
+expand_list() {
+	echo "$1" | tr ',' '\n' | awk -F- 'NF { if (NF == 1) print $1; else for (i = $1; i <= $2; i++) print i }'
+}
+
+# Online CPUs that are the first thread of their physical core.
+physical_cpus() {
+	for c in $(expand_list "$(cat $CPU/online)"); do
+		first=$(expand_list "$(cat $CPU/cpu$c/topology/thread_siblings_list)" | head -n 1)
+		[ "$first" = "$c" ] && echo $c
+	done
+}
+
+in_list() { echo "$2" | grep -qx "$1"; }
+
+# An E-core is low-power (LP-E) when it has no L3 cache, or does not share
+# its L3 with the P-cores (Meteor Lake / Arrow Lake / Lunar Lake SoC tile).
+is_lpe() {
+	l3=$CPU/cpu$1/cache/index3/shared_cpu_list
+	[ -r "$l3" ] || return 0
+	p_first=$(echo "$P_ALL" | head -n 1)
+	[ -n "$p_first" ] || return 1
+	in_list "$p_first" "$(expand_list "$(cat $l3)")" && return 1
+	return 0
+}
+
+detect() {
+	PHYS=$(physical_cpus)
+	if [ -r $SYS/devices/cpu_core/cpus ] && [ -r $SYS/devices/cpu_atom/cpus ]; then
+		HYBRID=yes
+		P_ALL=$(expand_list "$(cat $SYS/devices/cpu_core/cpus)")
+		E_ALL=$(expand_list "$(cat $SYS/devices/cpu_atom/cpus)")
+		# Arrow Lake and later list the low-power E-cores in their own PMU
+		LPE_ALL=""
+		[ -r $SYS/devices/cpu_lowpower/cpus ] && LPE_ALL=$(expand_list "$(cat $SYS/devices/cpu_lowpower/cpus)")
+	else
+		HYBRID=no
+		P_ALL=$(expand_list "$(cat $CPU/online)")
+		E_ALL=""
+		LPE_ALL=""
+	fi
+	P=""; E=""; LPE=""
+	for c in $PHYS; do
+		if in_list $c "$P_ALL"; then P="$P $c"
+		elif in_list $c "$LPE_ALL"; then LPE="$LPE $c"
+		elif in_list $c "$E_ALL"; then
+			if is_lpe $c; then LPE="$LPE $c"; else E="$E $c"; fi
+		fi
+	done
+	set -- $P;   NP=$#
+	set -- $E;   NE=$#
+	set -- $LPE; NLPE=$#
+	set -- $PHYS; NPHYS=$#
+	set -- $(expand_list "$(cat $CPU/online)"); NLOG=$#
+	# Safety net: a CPU without any classified core (should not happen)
+	if [ $NP -eq 0 ]; then P="$E"; NP=$NE; E=""; NE=0; fi
+	# Generation: P-cores, plus E-cores up to 6 threads (never more than P + E)
+	T=$NP
+	if [ $NP -lt 6 ] && [ $NE -gt 0 ]; then
+		T=6
+		[ $T -gt $((NP + NE)) ] && T=$((NP + NE))
+	fi
+	TB=$((NP + NE))
+	# OpenMP places: P-cores first, then E-cores; thread i runs on place i.
+	PLACES=$(for c in $P $E; do printf '{%s},' $c; done | sed 's/,$//')
+	MODEL_NAME=$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo 2>/dev/null | head -n 1)
+}
+
+print_env() {
+	cat <<EOF
+export OMP_PLACES='$PLACES'
+export OMP_PROC_BIND=close
+export LLAMA_ARG_THREADS=$T
+export LLAMA_TUNE_T=$T
+export LLAMA_TUNE_TB=$TB
+EOF
+}
+
+report() {
+	echo "CPU:              ${MODEL_NAME:-unknown}"
+	echo "Hybrid:           $HYBRID"
+	echo "Physical cores:   $NPHYS  (P: $NP, E: $NE, LP-E: $NLPE, logical CPUs: $NLOG)"
+	[ $NLPE -gt 0 ] && echo "Not used:         LP-E cores$LPE (slow, far from memory)"
+	echo "Generation   -t:  $T   (CPUs$(echo $P $E | cut -d' ' -f1-$T | sed 's/^/ /'))"
+	echo "Prompt      -tb:  $TB  (CPUs$P$E)"
+	echo "Pinning:          OMP_PLACES=$PLACES OMP_PROC_BIND=close"
+}
+
+# Add -t/-tb unless the caller already chose them.
+run() {
+	export OMP_PLACES="$PLACES" OMP_PROC_BIND=close
+	cmd=$1; shift
+	case " $* " in
+	*" -t "*|*" --threads "*) set -- "$@" ;;
+	*) set -- -t "$T" "$@" ;;
+	esac
+	case " $* " in
+	*" -tb "*|*" --threads-batch "*) ;;
+	*) case "$cmd" in
+	   *llama-bench) ;;   # llama-bench has no -tb
+	   *) set -- -tb "$TB" "$@" ;;
+	   esac ;;
+	esac
+	exec "$cmd" "$@"
+}
+
+bench() {
+	model=$1
+	[ -r "$model" ] || { echo "llama-tune: model '$model' not found" >&2; exit 1; }
+	export OMP_PLACES="$PLACES" OMP_PROC_BIND=close
+	cands=$(printf '%s\n' $T $TB $NPHYS | awk '$1 > 0' | sort -n -u | tr '\n' ',' | sed 's/,$//')
+	echo "Pinned (OMP_PLACES), threads $cands, $model"
+	llama-bench -m "$model" -t "$cands" -p 256 -n 64 -r 2
+	echo
+	echo "Unpinned, for comparison:"
+	env -u OMP_PLACES -u OMP_PROC_BIND llama-bench -m "$model" -t "$cands" -p 256 -n 64 -r 2
+	echo
+	echo "Tuned choice: -t $T -tb $TB"
+}
+
+detect
+case "${1:-}" in
+"")            report ;;
+--env)         print_env ;;
+run)           shift; [ $# -ge 1 ] || { echo "usage: llama-tune run CMD [ARGS]" >&2; exit 2; }; run "$@" ;;
+--bench)       shift; [ $# -ge 1 ] || { echo "usage: llama-tune --bench MODEL" >&2; exit 2; }; bench "$1" ;;
+-h|--help)     sed -n '2,/^$/s/^# \{0,1\}//p' "$0" ;;
+*)             echo "llama-tune: unknown option '$1' (see --help)" >&2; exit 2 ;;
+esac

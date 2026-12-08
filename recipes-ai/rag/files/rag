@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""rag: ask questions about your own documents, fully offline.
+
+  rag ingest DIR|FILE ...   add or update documents in the index
+  rag ask "QUESTION"        answer from the documents, with sources
+  rag search "QUERY"        show the matching passages only (no LLM)
+  rag docs                  list indexed documents
+  rag prune                 drop documents whose files are gone
+  rag status                index and server status
+  rag stop                  stop the model servers
+
+Options: --index PATH (or RAG_INDEX), --config FILE (or RAG_CONFIG), -k N, --json
+"""
+
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(0, "/usr/lib/rag")
+import ragcore  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="rag", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--index")
+    ap.add_argument("--config")
+    ap.add_argument("-k", type=int, help="number of passages (default from config)")
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    ap.add_argument("cmd", choices=["ingest", "ask", "search", "docs", "prune", "status", "stop"])
+    ap.add_argument("args", nargs="*")
+    a = ap.parse_intermixed_args()
+
+    try:
+        cfg = ragcore.load_config(a.config)
+        if a.cmd == "stop":  # servers only, no index needed
+            for name in ("llm", "embed"):
+                ragcore.Server(name, "", cfg["run_dir"], [], 0).stop()
+            return 0
+        rag = ragcore.Rag(cfg, a.index)
+
+        if a.cmd == "ingest":
+            if not a.args:
+                ap.error("ingest needs at least one file or directory")
+
+            def prog(i, n, f):
+                if not a.json and f:
+                    sys.stderr.write("\r[%d/%d] %s\033[K" % (i + 1, n, os.path.basename(f)[:60]))
+            s = rag.ingest(a.args, prog)
+            if a.json:
+                print(json.dumps(s, indent=1))
+            else:
+                sys.stderr.write("\r\033[K")
+                print("%(files)d files: %(added)d added, %(updated)d updated, %(unchanged)d unchanged, "
+                      "%(failed)d failed, %(chunks)d new passages, %(seconds)ss" % s)
+                for e in s["errors"]:
+                    print("  failed: " + e)
+            return 1 if s["failed"] else 0
+
+        if a.cmd in ("ask", "search"):
+            q = " ".join(a.args).strip()
+            if not q:
+                ap.error("%s needs a question" % a.cmd)
+            if a.cmd == "search":
+                hits = rag.search(q, a.k)
+                if a.json:
+                    print(json.dumps(hits, indent=1))
+                for i, h in enumerate(hits, 1):
+                    print("[%d] %s p.%d  sim %.3f%s" % (i, h["path"], h["page"], h["similarity"],
+                                                       "  +keyword" if h["keyword"] else ""))
+                    print("    " + h["text"][:300].replace("\n", " ") + "\n")
+                return 0
+            stream = None if a.json else (lambda t: (sys.stdout.write(t), sys.stdout.flush()))
+            r = rag.ask(q, a.k, stream)
+            if a.json:
+                print(json.dumps(r, indent=1))
+                return 0
+            if r.get("mode") == "general":
+                print("\n\n(General answer from the language model, not from the documents.)")
+            if r["sources"]:
+                print("\n\nSources:")
+                for h in r["sources"]:
+                    print("  [%d] %s, page %d" % (h["n"], h["path"], h["page"]))
+            else:
+                print()
+            t = r["timings"]
+            print("\n(%s s to first word, %s s total; prompt %s tok at %s tok/s, answer %s tok at %s tok/s)"
+                  % (t.get("first_token_s"), t.get("total_s"), t.get("prompt_tokens"),
+                     t.get("prompt_tok_s"), t.get("answer_tokens"), t.get("answer_tok_s")))
+            return 0
+
+        if a.cmd == "docs":
+            for path, pages, chunks, size, _ in rag.documents():
+                print("%6d KB %4d p %5d passages  %s" % (size // 1024, pages, chunks, path))
+            return 0
+        if a.cmd == "prune":
+            for p in rag.remove_missing():
+                print("removed " + p)
+            return 0
+        if a.cmd == "status":
+            print(json.dumps(rag.status(), indent=1))
+            return 0
+    except ragcore.RagError as e:
+        print("rag: " + str(e), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
