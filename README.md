@@ -10,6 +10,9 @@ any machine that runs Linux (developed and tested on x86-64).
 
 Repository: https://github.com/Vasu-Eng/meta-rag (branch `wrynose`)
 
+Listed on the OpenEmbedded Layer Index:
+https://layers.openembedded.org/layerindex/branch/master/layer/meta-rag/
+
 ## Recipes
 
 | Recipe | What it provides |
